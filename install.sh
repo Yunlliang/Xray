@@ -81,7 +81,7 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_core
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=$author/$is_core
-is_pkg="wget unzip"
+is_pkg="wget unzip ca-certificates"
 is_config_json=$is_core_dir/config.json
 tmp_var_lists=(
     tmpcore
@@ -93,26 +93,57 @@ tmp_var_lists=(
     is_pkg_ok
 )
 
-# tmp dir
-tmpdir=$(mktemp -u)
-[[ ! $tmpdir ]] && {
-    tmpdir=/tmp/tmp-$RANDOM
-}
+# atomic private tmpdir (0700)
+tmpdir=$(mktemp -d /tmp/xray-install.XXXXXX) || err "创建安全临时目录失败."
+chmod 700 "$tmpdir"
+trap '[[ -n "${tmpdir:-}" && -d "$tmpdir" ]] && rm -rf "$tmpdir"' EXIT INT TERM
 
 # set up var
-for i in ${tmp_var_lists[*]}; do
-    export $i=$tmpdir/$i
+for i in "${tmp_var_lists[@]}"; do
+    export "$i=$tmpdir/$i"
 done
 
 # load bash script.
 load() {
-    . $is_sh_dir/src/$1
+    . "$is_sh_dir/src/$1"
 }
 
-# wget add --no-check-certificate
+# wget with HTTPS certificate verification enabled
 _wget() {
-    [[ $proxy ]] && export https_proxy=$proxy
-    wget --no-check-certificate $*
+    [[ -n "${proxy:-}" ]] && export https_proxy="$proxy"
+    wget "$@"
+}
+
+# verify SHA256 digest (fail-closed)
+verify_sha256() {
+    local file="$1"
+    local expected="$2"
+    local label="${3:-$file}"
+    local actual=""
+
+    expected=$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+        msg err "校验 ${label} 失败: 无效的 SHA256 摘要"
+        return 1
+    fi
+
+    if type -P sha256sum &>/dev/null; then
+        actual=$(sha256sum "$file" | awk '{print $1}')
+    elif type -P shasum &>/dev/null; then
+        actual=$(shasum -a 256 "$file" | awk '{print $1}')
+    elif type -P openssl &>/dev/null; then
+        actual=$(openssl dgst -sha256 "$file" | awk '{print $NF}')
+    else
+        msg err "校验 ${label} 失败: 系统缺少 sha256sum / shasum / openssl"
+        return 1
+    fi
+
+    actual=$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    if [[ "$actual" != "$expected" ]]; then
+        msg err "校验 ${label} SHA256 不匹配 (预期: ${expected}, 实际: ${actual})"
+        return 1
+    fi
+    return 0
 }
 
 # print a mesage
@@ -148,10 +179,14 @@ show_help() {
 install_pkg() {
     cmd_not_found=
     for i in $*; do
-        [[ ! $(type -P $i) ]] && cmd_not_found="$cmd_not_found,$i"
+        if [[ "$i" == "ca-certificates" ]]; then
+            [[ ! -f /etc/ssl/certs/ca-certificates.crt && ! -f /etc/pki/tls/certs/ca-bundle.crt ]] && cmd_not_found="$cmd_not_found,$i"
+        else
+            [[ ! $(type -P "$i") ]] && cmd_not_found="$cmd_not_found,$i"
+        fi
     done
     if [[ $cmd_not_found ]]; then
-        pkg=$(echo $cmd_not_found | sed 's/,/ /g')
+        pkg=$(echo "$cmd_not_found" | sed 's/,/ /g')
         msg warn "安装依赖包 >${pkg}"
         if [[ $is_alpine ]]; then
             $cmd add $pkg &>/dev/null
@@ -167,33 +202,34 @@ install_pkg() {
                 $cmd update -y &>/dev/null
                 $cmd install -y $pkg &>/dev/null
             fi
-            [[ $? == 0 ]] && >$is_pkg_ok
+            [[ $? == 0 ]] && >"$is_pkg_ok"
         else
-            >$is_pkg_ok
+            >"$is_pkg_ok"
         fi
     else
-        >$is_pkg_ok
+        >"$is_pkg_ok"
     fi
 }
 
-# download file
+# download file with integrity verification
 download() {
+    local link name tmpfile is_ok dgst_file expected_sha
     case $1 in
     core)
-        link=https://github.com/${is_core_repo}/releases/latest/download/${is_core}-linux-${is_core_arch}.zip
+        link="https://github.com/${is_core_repo}/releases/latest/download/${is_core}-linux-${is_core_arch}.zip"
         [[ $is_core_ver ]] && link="https://github.com/${is_core_repo}/releases/download/${is_core_ver}/${is_core}-linux-${is_core_arch}.zip"
         name=$is_core_name
         tmpfile=$tmpcore
         is_ok=$is_core_ok
         ;;
     sh)
-        link=https://github.com/${is_sh_repo}/releases/latest/download/code.zip
+        link="https://github.com/${is_sh_repo}/releases/latest/download/code.zip"
         name="$is_core_name 脚本"
         tmpfile=$tmpsh
         is_ok=$is_sh_ok
         ;;
     jq)
-        link=https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-$is_jq_arch
+        link="https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-${is_jq_arch}"
         name="jq"
         tmpfile=$tmpjq
         is_ok=$is_jq_ok
@@ -201,15 +237,57 @@ download() {
     esac
 
     msg warn "下载 ${name} > ${link}"
-    if _wget -t 3 -q -c $link -O $tmpfile; then
-        mv -f $tmpfile $is_ok
+    rm -f "$tmpfile"
+    if ! _wget -t 3 -q "$link" -O "$tmpfile"; then
+        rm -f "$tmpfile"
+        return 1
     fi
+
+    case $1 in
+    core)
+        dgst_file="${tmpfile}.dgst"
+        if ! _wget -t 3 -q "${link}.dgst" -O "$dgst_file"; then
+            msg err "下载 ${name} 校验文件 (.dgst) 失败"
+            rm -f "$tmpfile" "$dgst_file"
+            return 1
+        fi
+        expected_sha=$(awk -F'= *' '/^SHA2-256=|^SHA256=/{print $2; exit}' "$dgst_file")
+        if ! verify_sha256 "$tmpfile" "$expected_sha" "$name"; then
+            rm -f "$tmpfile" "$dgst_file"
+            return 1
+        fi
+        msg ok "${name} SHA256 校验通过"
+        ;;
+    jq)
+        dgst_file="${tmpfile}.sha256"
+        if ! _wget -t 3 -q "https://github.com/jqlang/jq/releases/download/jq-1.7.1/sha256sum.txt" -O "$dgst_file"; then
+            msg err "下载 jq 校验文件 (sha256sum.txt) 失败"
+            rm -f "$tmpfile" "$dgst_file"
+            return 1
+        fi
+        expected_sha=$(awk -v f="jq-linux-${is_jq_arch}" '$2 == f {print $1; exit}' "$dgst_file")
+        if ! verify_sha256 "$tmpfile" "$expected_sha" "jq"; then
+            rm -f "$tmpfile" "$dgst_file"
+            return 1
+        fi
+        msg ok "jq SHA256 校验通过"
+        ;;
+    esac
+
+    mv -f "$tmpfile" "$is_ok"
 }
 
-# get server ip
+# get server ip (safe parsing without arbitrary export)
 get_ip() {
-    export "$(_wget -4 -qO- https://one.one.one.one/cdn-cgi/trace | grep ip=)" &>/dev/null
-    [[ -z $ip ]] && export "$(_wget -6 -qO- https://one.one.one.one/cdn-cgi/trace | grep ip=)" &>/dev/null
+    local parsed_ip
+    parsed_ip=$(_wget -4 -qO- https://one.one.one.one/cdn-cgi/trace | awk -F= '/^ip=/{print $2; exit}')
+    if [[ -z "$parsed_ip" ]]; then
+        parsed_ip=$(_wget -6 -qO- https://one.one.one.one/cdn-cgi/trace | awk -F= '/^ip=/{print $2; exit}')
+    fi
+    if [[ "$parsed_ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
+        ip="$parsed_ip"
+        export ip
+    fi
 }
 
 # check background tasks status
@@ -224,7 +302,7 @@ check_status() {
     # download file status
     if [[ $is_wget ]]; then
         [[ ! -f $is_core_ok ]] && {
-            msg err "下载 ${is_core_name} 失败"
+            msg err "下载或校验 ${is_core_name} 失败"
             is_fail=1
         }
         [[ ! -f $is_sh_ok ]] && {
@@ -232,7 +310,7 @@ check_status() {
             is_fail=1
         }
         [[ ! -f $is_jq_ok ]] && {
-            msg err "下载 jq 失败"
+            msg err "下载或校验 jq 失败"
             is_fail=1
         }
     else
@@ -303,7 +381,7 @@ pass_args() {
 
 # exit and remove tmpdir
 exit_and_del_tmpdir() {
-    rm -rf $tmpdir
+    [[ -n "${tmpdir:-}" && -d "$tmpdir" ]] && rm -rf "$tmpdir"
     [[ ! $1 ]] && {
         msg err "哦豁.."
         msg err "安装过程出现错误..."
@@ -311,7 +389,7 @@ exit_and_del_tmpdir() {
         echo
         exit 1
     }
-    exit
+    exit 0
 }
 
 # main
@@ -323,7 +401,7 @@ main() {
     }
 
     # check parameters
-    [[ $# -gt 0 ]] && pass_args $@
+    [[ $# -gt 0 ]] && pass_args "$@"
 
     # show welcome msg
     clear
@@ -335,16 +413,15 @@ main() {
     msg warn "开始安装..."
     [[ $is_core_ver ]] && msg warn "${is_core_name} 版本: ${yellow}$is_core_ver${none}"
     [[ $proxy ]] && msg warn "使用代理: ${yellow}$proxy${none}"
-    # create tmpdir
-    mkdir -p $tmpdir
+
     # if is_core_file, copy file
     [[ $is_core_file ]] && {
-        cp -f $is_core_file $is_core_ok
+        cp -f "$is_core_file" "$is_core_ok"
         msg warn "${yellow}${is_core_name} 文件使用 > $is_core_file${none}"
     }
     # local dir install sh script
     [[ $local_install ]] && {
-        >$is_sh_ok
+        >"$is_sh_ok"
         msg warn "${yellow}本地获取安装脚本 > $PWD ${none}"
     }
 
@@ -363,7 +440,7 @@ main() {
 
     # jq
     if [[ $(type -P jq) ]]; then
-        >$is_jq_ok
+        >"$is_jq_ok"
     else
         jq_not_found=1
     fi
@@ -381,18 +458,24 @@ main() {
     # check background tasks status
     check_status
 
-    # test $is_core_file
-    if [[ $is_core_file ]]; then
-        unzip -qo $is_core_ok -d $tmpdir/testzip &>/dev/null
-        [[ $? != 0 ]] && {
-            msg err "${is_core_name} 文件无法通过测试."
-            exit_and_del_tmpdir
-        }
-        for i in ${is_core} geoip.dat geosite.dat; do
-            [[ ! -f $tmpdir/testzip/$i ]] && is_file_err=1 && break
-        done
-        [[ $is_file_err ]] && {
-            msg err "${is_core_name} 文件无法通过测试."
+    # verify core zip structure (for both downloaded and custom -f file)
+    unzip -qo "$is_core_ok" -d "$tmpdir/testzip" &>/dev/null
+    [[ $? != 0 ]] && {
+        msg err "${is_core_name} 文件无法通过测试."
+        exit_and_del_tmpdir
+    }
+    for i in ${is_core} geoip.dat geosite.dat; do
+        [[ ! -f "$tmpdir/testzip/$i" ]] && is_file_err=1 && break
+    done
+    [[ $is_file_err ]] && {
+        msg err "${is_core_name} 文件无法通过测试."
+        exit_and_del_tmpdir
+    }
+
+    # verify sh zip integrity when not local_install
+    if [[ ! $local_install ]]; then
+        unzip -tq "$is_sh_ok" &>/dev/null || {
+            msg err "${is_core_name} 脚本压缩包完整性校验失败."
             exit_and_del_tmpdir
         }
     fi
@@ -404,56 +487,63 @@ main() {
     }
 
     # create sh dir...
-    mkdir -p $is_sh_dir
+    mkdir -p "$is_sh_dir"
 
     # copy sh file or unzip sh zip file.
     if [[ $local_install ]]; then
-        cp -rf $PWD/* $is_sh_dir
+        cp -rf "$PWD"/* "$is_sh_dir"
     else
-        unzip -qo $is_sh_ok -d $is_sh_dir
+        unzip -qo "$is_sh_ok" -d "$is_sh_dir"
     fi
 
     # create core bin dir
-    mkdir -p $is_core_dir/bin
-    # copy core file or unzip core zip file
-    if [[ $is_core_file ]]; then
-        cp -rf $tmpdir/testzip/* $is_core_dir/bin
-    else
-        unzip -qo $is_core_ok -d $is_core_dir/bin
-    fi
+    mkdir -p "$is_core_dir/bin"
+    cp -rf "$tmpdir/testzip"/* "$is_core_dir/bin"
 
-    # add alias
-    echo "alias $is_core=$is_sh_bin" >>/root/.bashrc
+    # add alias idempotently
+    grep -qxF "alias $is_core=$is_sh_bin" /root/.bashrc 2>/dev/null || echo "alias $is_core=$is_sh_bin" >>/root/.bashrc
 
     # core command
-    ln -sf $is_sh_dir/$is_core.sh $is_sh_bin
+    ln -sf "$is_sh_dir/$is_core.sh" "$is_sh_bin"
 
     # jq
-    [[ $jq_not_found ]] && mv -f $is_jq_ok /usr/bin/jq
+    [[ $jq_not_found ]] && mv -f "$is_jq_ok" /usr/bin/jq
 
     # chmod
-    chmod +x $is_core_bin $is_sh_bin /usr/bin/jq
+    chmod 755 "$is_core_bin" "$is_sh_bin" /usr/bin/jq
 
     # create log dir
-    mkdir -p $is_log_dir
+    mkdir -p "$is_log_dir"
 
     # show a tips msg
     msg ok "生成配置文件..."
 
-    # create systemd service
+    # create systemd service (least-privilege user + sandbox)
     load systemd.sh
     is_new_install=1
-    install_service $is_core &>/dev/null
+    install_service "$is_core" &>/dev/null
 
-    # create condf dir
-    mkdir -p $is_conf_dir
+    # create conf dir
+    mkdir -p "$is_conf_dir"
 
     load core.sh
     # create a config
     add hy2
+
+    # re-apply least-privilege ownership/permissions on newly generated configs & restart cleanly
+    apply_service_permissions "$is_core"
+    if [[ $is_alpine ]]; then
+        rc-service "$is_core" restart &>/dev/null || true
+    else
+        systemctl restart "$is_core" &>/dev/null || true
+    fi
+
+    # post-install security check (systemd permissions, listening ports, firewall)
+    check_service_security "$is_core"
+
     # remove tmp dir and exit.
     exit_and_del_tmpdir ok
 }
 
 # start.
-main $@
+main "$@"
