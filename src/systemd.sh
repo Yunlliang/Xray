@@ -19,9 +19,26 @@ apply_service_permissions() {
     case $svc in
     xray | v2ray)
         ensure_service_user "$is_core"
-        mkdir -p "$is_core_dir" "$is_conf_dir" "$is_log_dir"
+        mkdir -p "$is_core_dir" "$is_core_dir/bin" "$is_conf_dir" "$is_log_dir"
         chown root:"$is_core" "$is_core_dir" "$is_conf_dir"
         chmod 750 "$is_core_dir" "$is_conf_dir"
+        chown root:"$is_core" "$is_core_dir/bin"
+        chmod 755 "$is_core_dir/bin"
+        [[ -f "$is_core_bin" ]] && chmod 755 "$is_core_bin"
+        [[ -f "$is_core_dir/bin/tls.crt" ]] && {
+            chown root:"$is_core" "$is_core_dir/bin/tls.crt"
+            chmod 644 "$is_core_dir/bin/tls.crt"
+        }
+        [[ -f "$is_core_dir/bin/tls.key" ]] && {
+            chown root:"$is_core" "$is_core_dir/bin/tls.key"
+            chmod 640 "$is_core_dir/bin/tls.key"
+        }
+        for dat_f in "$is_core_dir/bin/geoip.dat" "$is_core_dir/bin/geosite.dat"; do
+            [[ -f "$dat_f" ]] && {
+                chown root:"$is_core" "$dat_f"
+                chmod 644 "$dat_f"
+            }
+        done
         [[ -f "$is_config_json" ]] && {
             chown root:"$is_core" "$is_config_json"
             chmod 640 "$is_config_json"
@@ -65,12 +82,52 @@ check_service_security() {
     done
 
     echo -e "监听端口检查 :"
+    local port_output="" has_port_tool=0 i
     if type -P ss &>/dev/null; then
-        ss -tulnp 2>/dev/null | grep -E "($svc|caddy)" || echo "  (暂未检测到监听端口，请确认服务已启动)"
+        has_port_tool=1
+        for i in 1 2 3; do
+            port_output=$(ss -tulnp 2>/dev/null | grep -E "($svc|caddy)" || true)
+            [[ -n "$port_output" ]] && break
+            sleep 1
+        done
+        if [[ -n "$port_output" ]]; then
+            echo "$port_output" | sed 's/^/  /'
+        else
+            echo "  (暂未检测到监听端口，请确认服务已启动)"
+        fi
     elif type -P netstat &>/dev/null; then
-        netstat -tulnp 2>/dev/null | grep -E "($svc|caddy)" || echo "  (暂未检测到监听端口，请确认服务已启动)"
+        has_port_tool=1
+        for i in 1 2 3; do
+            port_output=$(netstat -tulnp 2>/dev/null | grep -E "($svc|caddy)" || true)
+            [[ -n "$port_output" ]] && break
+            sleep 1
+        done
+        if [[ -n "$port_output" ]]; then
+            echo "$port_output" | sed 's/^/  /'
+        else
+            echo "  (暂未检测到监听端口，请确认服务已启动)"
+        fi
     else
         echo "  (系统未安装 ss / netstat)"
+    fi
+
+    if [[ ($has_port_tool -eq 1 && -z "$port_output") || (! $is_alpine && "${active_state:-}" != "active") ]]; then
+        echo -e "异常诊断日志 :"
+        if [[ $is_alpine ]]; then
+            if [[ -s "$is_log_dir/error.log" ]]; then
+                tail -n 15 "$is_log_dir/error.log" 2>/dev/null | sed 's/^/  /'
+            elif [[ -s "$is_log_dir/openrc.err" ]]; then
+                tail -n 15 "$is_log_dir/openrc.err" 2>/dev/null | sed 's/^/  /'
+            else
+                echo "  (未找到错误日志)"
+            fi
+        else
+            if type -P journalctl &>/dev/null; then
+                journalctl -u "$svc" --no-pager -n 15 2>/dev/null | sed 's/^/  /'
+            elif [[ -s "$is_log_dir/error.log" ]]; then
+                tail -n 15 "$is_log_dir/error.log" 2>/dev/null | sed 's/^/  /'
+            fi
+        fi
     fi
 
     echo -e "防火墙状态   :"

@@ -529,6 +529,7 @@ main() {
     load core.sh
     # create a config
     add hy2
+    wait
 
     # re-apply least-privilege ownership/permissions on newly generated configs & restart cleanly
     apply_service_permissions "$is_core"
@@ -537,6 +538,7 @@ main() {
     else
         systemctl restart "$is_core" &>/dev/null || true
     fi
+    sleep 1
 
     # post-install security check (systemd permissions, listening ports, firewall)
     check_service_security "$is_core"

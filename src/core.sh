@@ -840,6 +840,10 @@ manage() {
         is_do_name_msg=$is_core_name
         ;;
     esac
+    if [[ $is_do == 'start' || $is_do == 'restart' ]]; then
+        type -t apply_service_permissions &>/dev/null || load systemd.sh
+        apply_service_permissions "$is_do_name" &>/dev/null
+    fi
     if [[ $is_alpine ]]; then
         case $is_do in
         enable)  rc-update add $is_do_name default &>/dev/null ;;
