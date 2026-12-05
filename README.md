@@ -2,6 +2,75 @@
 
 最好用的 Xray 一键安装脚本 & 管理脚本
 
+# 安全加固版安装与使用
+
+### 1. 推荐安装方式（源码 + 本地模式 `-l`）
+
+> 请在 **root** 用户下执行（支持 Ubuntu / Debian / CentOS / Alpine，仅 64 位系统）：
+
+```bash
+git clone https://github.com/Yunlliang/Xray.git
+cd Xray
+bash install.sh -l
+```
+
+说明：使用 `-l` 参数会直接从当前克隆仓库的 `src/` 目录安装安全加固版脚本，而不是从上游 `233boy/xray` 下载 `code.zip`。安装完成后默认自动生成一个 `hy2`（Hysteria2）配置并执行安装后安全自检。
+
+### 2. 常用安装参数
+
+```bash
+bash install.sh -l -v v1.8.24                # 指定安装的 Xray 核心版本
+bash install.sh -l -f /root/Xray-linux-64.zip # 使用本地离线 Xray 核心包
+bash install.sh -l -p http://127.0.0.1:2333   # 通过代理下载核心与依赖
+bash install.sh -h                            # 查看安装脚本帮助
+```
+
+### 3. 安全加固内容速览
+
+- **开启 HTTPS 证书校验**：移除 `_wget` 中的 `--no-check-certificate`，并在依赖中自动确保安装 `ca-certificates`。
+- **下载文件 SHA256 强制校验（Fail-Closed）**：Xray 核心（`.dgst`）、`jq`（`sha256sum.txt`）、`geoip.dat` / `geosite.dat`（`.sha256sum`）以及 Caddy（`checksums.txt`）均在下载后校验 SHA256 摘要及压缩包完整性，校验失败立即中止并清理。
+- **安全临时目录**：使用 `mktemp -d`（权限 `0700`）创建专属临时目录，并通过 `trap` 在退出或异常中断时自动清理。
+- **最小权限与 systemd 沙箱**：自动创建无登录系统用户 `xray` / `caddy` 运行服务；启用 `NoNewPrivileges=true`、`ProtectSystem=strict`、`ProtectHome=true`、`PrivateTmp=true`、`LockPersonality=true` 并仅保留 `CAP_NET_BIND_SERVICE` / `CAP_NET_ADMIN` 能力；收紧 `/etc/xray` 与 `/etc/xray/conf`（`0750`）、配置文件（`0640`）和 `/var/log/xray`（`0750`）权限。
+- **安装后自动安全检查**：安装结束自动输出 systemd 服务状态、运行用户、沙箱配置、目录权限、`ss`/`netstat` 监听端口以及 `ufw` / `firewalld` / `nftables` / `iptables` 防火墙状态。
+
+### 4. 日常管理常用命令
+
+```bash
+xray                    # 打开交互式管理菜单
+xray add                # 添加配置（支持 reality / hy2 / xhttp / vws / tws / ss 等）
+xray info [name]        # 查看配置详情
+xray url [name]         # 查看分享链接
+xray qr [name]          # 生成配置二维码
+xray change [name] ...  # 修改配置（端口 / UUID / 域名 / 协议等）
+xray del [name]         # 删除配置（直接删除，谨慎使用）
+
+xray status             # 查看服务运行状态
+xray start | stop | restart   # 启动 / 停止 / 重启 Xray 服务
+xray log | logerr       # 查看访问日志 / 错误日志
+
+xray update core        # 更新 Xray 核心（带 SHA256 校验）
+xray update dat         # 更新 geoip.dat / geosite.dat（带 SHA256 校验）
+xray update caddy       # 更新 Caddy（带 SHA256 校验）
+```
+
+> **注意**：请勿执行 `xray update sh` 或 `xray U`。当前脚本内 `is_sh_repo` 仍指向原上游仓库（`233boy/xray`），执行脚本自更新会覆盖本地安全加固版的 `src/` 文件。如需更新脚本，请从本仓库 `git pull` 拉取最新源码后重新覆盖或本地安装。
+
+### 5. 安装后手动巡检命令
+
+```bash
+# 1) 检查服务运行状态、用户与 systemd 沙箱权限
+systemctl status xray
+systemctl show -p User,NoNewPrivileges,ProtectSystem,CapabilityBoundingSet xray
+
+# 2) 检查实际监听端口
+ss -tulnp | grep -E 'xray|caddy'
+
+# 3) 检查本机防火墙放行情况（若使用云服务器，也需在安全组放行对应 TCP/UDP 端口；hy2 使用 UDP 端口）
+ufw status
+# 或 firewalld:
+firewall-cmd --list-ports
+```
+
 # 特点
 
 - 快速安装
